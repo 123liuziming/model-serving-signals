@@ -70,10 +70,12 @@ help: ## Display this help.
 .PHONY: fmt
 fmt: ## Run go fmt against code.
 	go fmt ./...
+	cd processor/modelservingtraceprocessor && go fmt ./...
 
 .PHONY: vet
 vet: ## Run go vet against code.
 	go vet ./...
+	cd processor/modelservingtraceprocessor && go vet ./...
 
 $(LOCALBIN):
 	mkdir -p $(LOCALBIN)
@@ -91,6 +93,7 @@ kind: $(LOCALBIN) ## Install kind locally if necessary.
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint against code.
 	$(GOLANGCI_LINT) run
+	cd processor/modelservingtraceprocessor && $(GOLANGCI_LINT) run ./...
 
 .PHONY: verify-boilerplate
 verify-boilerplate: ## Verify license boilerplate headers on source files.
@@ -99,6 +102,7 @@ verify-boilerplate: ## Verify license boilerplate headers on source files.
 .PHONY: test
 test: fmt vet lint verify-boilerplate verify-grafana ## Run unit tests.
 	go test $$(go list ./... | grep -v /test/e2e)
+	cd processor/modelservingtraceprocessor && go test ./...
 
 .PHONY: update-contract-golden
 update-contract-golden: ## Regenerate the contract signals golden file.

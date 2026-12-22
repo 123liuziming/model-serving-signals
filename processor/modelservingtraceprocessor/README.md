@@ -1,0 +1,85 @@
+# Model serving trace processor
+
+`modelservingtrace` is an experimental, traces-only OpenTelemetry Collector
+processor for the [inference request trace proposal](https://github.com/kubernetes-sigs/model-serving-signals/pull/120).
+It consumes native OTLP data from unmodified vLLM and SGLang servers.
+See the [Collector Builder example](../../examples/tracing/) to run it.
+
+## Configuration
+
+```yaml
+processors:
+  modelservingtrace:
+    services:
+      chat-backend:
+        engine: sglang
+        role: unified
+        model: chat-default
+```
+
+Each key under `services` matches one exact resource `service.name`. Other services
+pass through. Each entry accepts the following options.
+
+| Option | Meaning |
+| --- | --- |
+| `engine` | Required. Selects the `vllm` or `sglang` mapping and supplies a missing `gen_ai.inference.engine.name`. |
+| `role` | Optional. Supplies the resource's fixed `gen_ai.inference.engine.role`. Omit when the engine or deployment sets it per instance. |
+| `model` | Optional. Supplies a missing `gen_ai.request.model` only when every caller uses the same alias. |
+
+Only `unified` instances produce a normalized request. With unknown roles, conflicting
+metadata or dedicated `prefill` and `decode` instances, the original span tree passes
+through. A role identifies an instance but cannot locate a KV transfer or join the
+two legs of a disaggregated request.
+
+## Native inputs and output
+
+The processor renames the request to `inference_request` in place. It preserves
+the trace and span IDs, parent, kind, timestamps, links, events and native attributes.
+The following mappings fill missing fields on the request.
+
+| Native field | Request attribute |
+| --- | --- |
+| `gen_ai.request.id`, falling back to SGLang's `rid` | `gen_ai.inference.request.id` |
+| `gen_ai.usage.prompt_tokens` | `gen_ai.usage.input_tokens` |
+| `gen_ai.usage.completion_tokens` | `gen_ai.usage.output_tokens` |
+| SGLang's `gen_ai.usage.cached_tokens` | `gen_ai.usage.cache_read.input_tokens` |
+
+The processor needs the caller's model alias and a positive final output count.
+It leaves requests missing either value unchanged. Cached tokens are included in
+the input total. Streaming requests use the final totals.
+
+### vLLM
+
+The [vLLM 0.34.0 `llm_request` span](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/engine/output_processor.py#L960-L1004)
+reports `gen_ai.latency.time_in_queue`, `gen_ai.latency.time_in_model_prefill` and
+`gen_ai.latency.time_in_model_decode` in seconds. These durations remain on the
+request. The span has no timestamps for the individual boundaries. Neither request
+arrival nor frontend time to first token establishes when the request entered the
+scheduler. The processor therefore emits no derived vLLM phases.
+
+### SGLang
+
+Use level 3 tracing and put `groupbytrace` before `modelservingtrace` when the
+tokenizer and scheduler export separate batches. The processor holds no state
+between batches. It follows parent IDs within the same service and trace from the
+`Req …` span through a scheduler thread to the
+[SGLang 0.5.23 stages](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/observability/req_time_stats.py#L802-L944).
+
+| Direct child of `inference_request` | `gen_ai.inference.phase` | Boundaries |
+| --- | --- | --- |
+| `inference.scheduler_queue` | `queue` | Start to end of `prefill_waiting` |
+| `inference.prefill` | `prefill` | Start to end of `prefill_forward` |
+| `inference.decode` | `decode` | End of `prefill_forward` to end of the last `decode_loop` |
+
+Prefill produces the first token. A single-token response skips decode. With N ≥ 2
+tokens, the last loop has `decode_ct = N - 2`. Starting decode at the first token
+includes any delay before the next scheduling decision.
+
+The processor keeps the native tree. It adds `INTERNAL` children only for a complete,
+unambiguous timeline within the request. It marks them with the experimental
+`model_serving_signals.phase.source=derived` and copies the request ID when
+available. Filter on `gen_ai.inference.phase` to avoid counting native stages twice.
+
+The supported scope is successful, single-sequence autoregressive generation.
+Preemption, speculative decoding, multiple outputs and failures can change timing
+semantics. The native spans do not always identify those cases.

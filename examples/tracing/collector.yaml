@@ -15,6 +15,8 @@ processors:
     services:
       vllm:
         engine: vllm
+        # Keep measured durations and label estimated span positions.
+        estimate_phase_timestamps: true
         role: unified
         model: trace-demo
       sglang:

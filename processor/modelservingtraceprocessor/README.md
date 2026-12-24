@@ -15,6 +15,11 @@ processors:
         engine: sglang
         role: unified
         model: chat-default
+      completion-backend:
+        engine: vllm
+        role: unified
+        model: completion-default
+        estimate_phase_timestamps: true
 ```
 
 Each key under `services` matches one exact resource `service.name`. Other services
@@ -25,6 +30,7 @@ pass through. Each entry accepts the following options.
 | `engine` | Required. Selects the `vllm` or `sglang` mapping and supplies a missing `gen_ai.inference.engine.name`. |
 | `role` | Optional. Supplies the resource's fixed `gen_ai.inference.engine.role`. Omit when the engine or deployment sets it per instance. |
 | `model` | Optional. Supplies a missing `gen_ai.request.model` only when every caller uses the same alias. |
+| `estimate_phase_timestamps` | Optional, vLLM only. Use measured durations to generate phase spans with estimated timestamps. Defaults to `false` for strict adherence to the draft. |
 
 Only `unified` instances produce a normalized request. With unknown roles, conflicting
 metadata or dedicated `prefill` and `decode` instances, the original span tree passes
@@ -48,14 +54,47 @@ The processor needs the caller's model alias and a positive final output count.
 It leaves requests missing either value unchanged. Cached tokens are included in
 the input total. Streaming requests use the final totals.
 
+### Common phase spans
+
+Both engine mappings use the same direct `INTERNAL` children. Filter on
+`gen_ai.inference.phase` to compare phases without counting native stages twice.
+Each child copies the request ID when available. Token counts stay on the request.
+
+| Child of `inference_request` | `gen_ai.inference.phase` | When emitted |
+| --- | --- | --- |
+| `inference.scheduler_queue` | `queue` | Complete timeline |
+| `inference.prefill` | `prefill` | Complete timeline |
+| `inference.decode` | `decode` | Complete timeline with at least two output tokens |
+
+The experimental attribute `model_serving_signals.phase.source` distinguishes
+`derived` (SGLang stage timestamps) from `estimated` (vLLM duration placement).
+Use `derived` when analyzing the ordering of events across services.
+
 ### vLLM
 
 The [vLLM 0.34.0 `llm_request` span](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/engine/output_processor.py#L960-L1004)
 reports `gen_ai.latency.time_in_queue`, `gen_ai.latency.time_in_model_prefill` and
 `gen_ai.latency.time_in_model_decode` in seconds. These durations remain on the
-request. The span has no timestamps for the individual boundaries. Neither request
-arrival nor frontend time to first token establishes when the request entered the
-scheduler. The processor therefore emits no derived vLLM phases.
+request. The span has no timestamps for the individual boundaries. In strict
+mode the processor preserves the normalized request alone.
+
+The example opts into `estimate_phase_timestamps: true` for a common waterfall.
+This is an extension to the draft's timing rules. The processor rounds each
+duration to the nearest nanosecond and keeps the three intervals contiguous.
+Only the position of the intervals on the timeline is estimated.
+
+1. The earliest possible queue entry is the request start.
+2. The last token must fit inside the request and precede or coincide with the
+   frontend's final observation (`gen_ai.latency.e2e`, if present). Subtract decode
+   time to bound the first token. Frontend time to first token, if present, is a
+   further upper bound.
+3. Subtract prefill and queue time to obtain the latest possible queue entry.
+   Place queue entry midway between the earliest and latest possible times.
+
+If a required duration is missing, invalid, or cannot fit, the processor leaves
+only the normalized request. A single-token request accepts an absent or zero
+decode duration. Never use estimated timestamps to infer gateway delay, KV
+transfer time or causal ordering with other spans.
 
 ### SGLang
 
@@ -65,20 +104,18 @@ between batches. It follows parent IDs within the same service and trace from th
 `Req …` span through a scheduler thread to the
 [SGLang 0.5.23 stages](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/observability/req_time_stats.py#L802-L944).
 
-| Direct child of `inference_request` | `gen_ai.inference.phase` | Boundaries |
-| --- | --- | --- |
-| `inference.scheduler_queue` | `queue` | Start to end of `prefill_waiting` |
-| `inference.prefill` | `prefill` | Start to end of `prefill_forward` |
-| `inference.decode` | `decode` | End of `prefill_forward` to end of the last `decode_loop` |
+| Phase | Boundaries |
+| --- | --- |
+| `queue` | Start to end of `prefill_waiting` |
+| `prefill` | Start to end of `prefill_forward` |
+| `decode` | End of `prefill_forward` to end of the last `decode_loop` |
 
 Prefill produces the first token. A single-token response skips decode. With N ≥ 2
 tokens, the last loop has `decode_ct = N - 2`. Starting decode at the first token
 includes any delay before the next scheduling decision.
 
 The processor keeps the native tree. It adds `INTERNAL` children only for a complete,
-unambiguous timeline within the request. It marks them with the experimental
-`model_serving_signals.phase.source=derived` and copies the request ID when
-available. Filter on `gen_ai.inference.phase` to avoid counting native stages twice.
+unambiguous timeline within the request.
 
 The supported scope is successful, single-sequence autoregressive generation.
 Preemption, speculative decoding, multiple outputs and failures can change timing

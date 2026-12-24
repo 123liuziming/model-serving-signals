@@ -21,25 +21,12 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
-type boundaries struct {
-	queued, scheduled, first, last pcommon.Timestamp
-}
-
-func (b boundaries) valid(s ptrace.Span) bool {
-	return s.StartTimestamp() <= b.queued && b.queued <= b.scheduled &&
-		b.scheduled <= b.first && b.first <= b.last && b.last <= s.EndTimestamp()
-}
-
 // In SGLang v0.5.23 scheduler slices are children of a thread span, itself
 // a child of the request. Keep the original thread/slice tree intact. Never
 // merge requests or ranks just because their spans share a trace ID.
 func (tree spanTree) sglangTimes(root ptrace.Span, tokens int64) boundaries {
 	var result boundaries
 	for _, thread := range tree.children(root) {
-		// Avoid duplicating native contract phases already on the request.
-		if strAttr(thread.Attributes(), phaseKey) != "" {
-			return boundaries{}
-		}
 		var t boundaries
 		var prefillStart pcommon.Timestamp
 		for _, stage := range tree.children(thread) {

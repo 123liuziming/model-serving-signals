@@ -34,8 +34,20 @@ const (
 	modelKey  = "gen_ai.request.model"
 	outputKey = "gen_ai.usage.output_tokens"
 	phaseKey  = "gen_ai.inference.phase"
+	sourceKey = "model_serving_signals.phase.source"
+	estimated = "estimated"
+	derived   = "derived"
 	request   = "inference_request"
 )
+
+type boundaries struct {
+	queued, scheduled, first, last pcommon.Timestamp
+}
+
+func (b boundaries) valid(s ptrace.Span) bool {
+	return s.StartTimestamp() <= b.queued && b.queued <= b.scheduled &&
+		b.scheduled <= b.first && b.first <= b.last && b.last <= s.EndTimestamp()
+}
 
 type traceProcessor struct {
 	component.StartFunc
@@ -80,7 +92,7 @@ func (p *traceProcessor) ConsumeTraces(ctx context.Context, td ptrace.Traces) er
 		if !ok || !svc.selectResource(attrs) {
 			continue
 		}
-		if svc.Engine == sglang && trees[name] == nil {
+		if (svc.Engine == sglang || svc.EstimatePhaseTimestamps) && trees[name] == nil {
 			trees[name] = make(spanTree)
 		}
 		tree := trees[name]
@@ -191,24 +203,43 @@ func (r requestSpan) normalize() {
 	copyCount(a, "gen_ai.usage.prompt_tokens", "gen_ai.usage.input_tokens")
 	copyCount(a, "gen_ai.usage.completion_tokens", outputKey)
 
-	// vLLM exports durations but no timestamps for the phase boundaries.
-	// Keep its gen_ai.latency.* attributes on the original request.
-	if r.service.Engine == vllm {
-		return
+	if r.service.Engine == sglang {
+		copyCount(a, "gen_ai.usage.cached_tokens", "gen_ai.usage.cache_read.input_tokens")
 	}
-	copyCount(a, "gen_ai.usage.cached_tokens", "gen_ai.usage.cache_read.input_tokens")
-	times := r.tree.sglangTimes(r.span, out.Int())
+	// Do not duplicate or mix phases if the engine already emitted them.
+	for _, child := range r.tree.children(r.span) {
+		if strAttr(child.Attributes(), phaseKey) != "" {
+			return
+		}
+		switch child.Name() {
+		case "inference.scheduler_queue", "inference.prefill", "inference.decode":
+			return
+		}
+	}
+
+	var times boundaries
+	source := derived
+	switch r.service.Engine {
+	case sglang:
+		times = r.tree.sglangTimes(r.span, out.Int())
+	case vllm:
+		if !r.service.EstimatePhaseTimestamps {
+			return
+		}
+		times = estimateVLLMTimes(r.span, out.Int())
+		source = estimated
+	}
 	if !times.valid(r.span) {
 		return
 	}
-	r.addPhase("inference.scheduler_queue", "queue", times.queued, times.scheduled)
-	r.addPhase("inference.prefill", "prefill", times.scheduled, times.first)
+	r.addPhase("inference.scheduler_queue", "queue", source, times.queued, times.scheduled)
+	r.addPhase("inference.prefill", "prefill", source, times.scheduled, times.first)
 	if out.Int() > 1 {
-		r.addPhase("inference.decode", "decode", times.first, times.last)
+		r.addPhase("inference.decode", "decode", source, times.first, times.last)
 	}
 }
 
-func (r requestSpan) addPhase(name, phase string, start, end pcommon.Timestamp) {
+func (r requestSpan) addPhase(name, phase, source string, start, end pcommon.Timestamp) {
 	s := r.group.Spans().AppendEmpty()
 	var id pcommon.SpanID
 	rand.Read(id[:])
@@ -222,7 +253,7 @@ func (r requestSpan) addPhase(name, phase string, start, end pcommon.Timestamp) 
 	s.SetStartTimestamp(start)
 	s.SetEndTimestamp(end)
 	s.Attributes().PutStr(phaseKey, phase)
-	s.Attributes().PutStr("model_serving_signals.phase.source", "derived")
+	s.Attributes().PutStr(sourceKey, source)
 	if id := strAttr(r.span.Attributes(), idKey); id != "" {
 		s.Attributes().PutStr(idKey, id)
 	}

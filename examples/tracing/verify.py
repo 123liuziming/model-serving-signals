@@ -115,15 +115,18 @@ def check(args, spans, parent, usage):
     assert int(a["gen_ai.usage.output_tokens"]) == usage["completion_tokens"]
     phases = [s for _, s in spans if "gen_ai.inference.phase" in attrs(s)]
     if args.engine == "vllm":
-        if usage["completion_tokens"] == 1:
-            assert a["gen_ai.latency.time_in_model_decode"] == 0
-        assert not phases
-        print(f"PASS {root['traceId']} output={usage['completion_tokens']} durations only")
-        return {
+        native = {
             "queue": a["gen_ai.latency.time_in_queue"],
             "prefill": a["gen_ai.latency.time_in_model_prefill"],
-            "decode": a["gen_ai.latency.time_in_model_decode"],
         }
+        if usage["completion_tokens"] == 1:
+            assert a.get("gen_ai.latency.time_in_model_decode", 0) == 0
+        else:
+            native["decode"] = a["gen_ai.latency.time_in_model_decode"]
+        if args.strict:
+            assert not phases
+            print(f"PASS {root['traceId']} output={usage['completion_tokens']} durations only")
+            return native
     names = ["queue", "prefill"]
     if usage["completion_tokens"] > 1:
         names.append("decode")
@@ -135,13 +138,22 @@ def check(args, spans, parent, usage):
         assert s["name"] == "inference." + ("scheduler_queue" if phase == "queue" else phase)
         assert s["parentSpanId"] == root["spanId"] and s["kind"] == 1
         assert attrs(s)["gen_ai.inference.request.id"] == a["gen_ai.inference.request.id"]
-        assert attrs(s)["model_serving_signals.phase.source"] == "derived"
+        source = "estimated" if args.engine == "vllm" else "derived"
+        assert attrs(s)["model_serving_signals.phase.source"] == source
         assert "gen_ai.usage.output_tokens" not in attrs(s)
         start, end = int(s["startTimeUnixNano"]), int(s["endTimeUnixNano"])
         assert int(root["startTimeUnixNano"]) <= start <= end <= int(root["endTimeUnixNano"])
         assert prev is None or prev == start
         prev = end
         durations[phase] = (end - start) / 1e9
+        if args.engine == "vllm":
+            assert abs(end - start - native[phase] * 1e9) <= 0.5
+            elapsed = end - int(root["startTimeUnixNano"])
+            if phase == "prefill" and "gen_ai.latency.time_to_first_token" in a:
+                assert elapsed <= a["gen_ai.latency.time_to_first_token"] * 1e9 + 0.5
+            if "gen_ai.latency.e2e" in a:
+                assert elapsed <= a["gen_ai.latency.e2e"] * 1e9 + 0.5
+            continue
         if phase == "queue":
             assert any(
                 s["name"] == "prefill_waiting" and int(s["startTimeUnixNano"]) == start
@@ -170,6 +182,9 @@ def main():
     parser.add_argument("--model", default="trace-demo")
     parser.add_argument("--file", type=Path, default=Path("/tmp/mss-traces.jsonl"))
     parser.add_argument("--timeout", type=float, default=90, help="Seconds to wait for export")
+    parser.add_argument(
+        "--strict", action="store_true", help="Expect vLLM timestamp estimation to be disabled"
+    )
     parser.add_argument(
         "--check-metrics", action="store_true", help="Compare native histograms on an idle server"
     )

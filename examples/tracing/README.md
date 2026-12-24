@@ -4,6 +4,21 @@ Build a Collector with the [model serving trace processor](../../processor/model
 and send it the native OTLP traces of a vLLM or SGLang server. The processor
 is a separate Go module and can also be added to an existing Collector distribution.
 
+The sample configuration produces the same phase names on both engines.
+Filter on `gen_ai.inference.phase` to see this view. A one-token response
+omits `inference.decode`.
+
+```text
+inference_request
+├── inference.scheduler_queue   gen_ai.inference.phase = queue
+├── inference.prefill           gen_ai.inference.phase = prefill
+└── inference.decode            gen_ai.inference.phase = decode
+```
+
+**Timing accuracy.** vLLM reports durations, so this example explicitly enables
+`estimate_phase_timestamps`. Its children carry `model_serving_signals.phase.source=estimated`.
+SGLang children carry `derived` and use the engine's stage timestamps.
+
 ## Build and run
 
 From this directory, with the Go version in the [processor module](../../processor/modelservingtraceprocessor/go.mod)
@@ -68,8 +83,11 @@ OTEL_SERVICE_NAME=vllm OTEL_BSP_SCHEDULE_DELAY=200 \
     --otlp-traces-endpoint http://127.0.0.1:4317
 ```
 
-Expect an `inference_request` span with native phase durations. A vLLM-only
-pipeline can omit `groupbytrace` to export requests immediately.
+The processor preserves the measured queue, prefill and decode durations. It
+[estimates their position within the request](../../processor/modelservingtraceprocessor/#vllm).
+For strict draft semantics, disable `estimate_phase_timestamps` and run
+`python3 verify.py vllm --strict`. This keeps the durations on the request
+without generating children. A vLLM-only pipeline can omit `groupbytrace`.
 
 ### SGLang 0.5.23
 

@@ -43,6 +43,9 @@ type Service struct {
 	Engine string `mapstructure:"engine"`
 	Role   string `mapstructure:"role"`
 	Model  string `mapstructure:"model"`
+	// EstimatePhaseTimestamps opts in to displaying vLLM's measured
+	// durations as spans with estimated positions within the request.
+	EstimatePhaseTimestamps bool `mapstructure:"estimate_phase_timestamps"`
 }
 
 func (c *Config) Validate() error {
@@ -52,6 +55,9 @@ func (c *Config) Validate() error {
 	for name, s := range c.Services {
 		if name == "" || (s.Engine != vllm && s.Engine != sglang) {
 			return fmt.Errorf("service %q requires a name and engine vllm or sglang", name)
+		}
+		if s.EstimatePhaseTimestamps && s.Engine != vllm {
+			return fmt.Errorf("service %q: estimate_phase_timestamps is only supported for vllm", name)
 		}
 		switch s.Role {
 		case "", "prefill", "decode", "unified":

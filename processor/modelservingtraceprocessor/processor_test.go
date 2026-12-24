@@ -18,6 +18,7 @@ package modelservingtraceprocessor
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"go.opentelemetry.io/collector/component"
@@ -94,7 +95,7 @@ func vllmRequest(spans ptrace.SpanSlice) ptrace.Span {
 	return s
 }
 
-func checkPhases(t *testing.T, spans ptrace.SpanSlice, times ...pcommon.Timestamp) {
+func checkPhases(t *testing.T, spans ptrace.SpanSlice, source string, times ...pcommon.Timestamp) {
 	t.Helper()
 	if spans.Len() != len(times) {
 		t.Fatalf("got %d spans, want %d", spans.Len(), len(times))
@@ -117,6 +118,7 @@ func checkPhases(t *testing.T, spans ptrace.SpanSlice, times ...pcommon.Timestam
 			t.Fatalf("unexpected %s interval %v..%v", phase, s.StartTimestamp(), s.EndTimestamp())
 		}
 		if _, ok := s.Attributes().Get(outputKey); ok || strAttr(s.Attributes(), phaseKey) != phase ||
+			strAttr(s.Attributes(), sourceKey) != source ||
 			strAttr(s.Attributes(), idKey) != strAttr(root.Attributes(), idKey) {
 			t.Fatalf("unexpected %s attributes %v", phase, s.Attributes().AsRaw())
 		}
@@ -155,6 +157,63 @@ func TestVLLMPreservesDurations(t *testing.T) {
 			after[outputKey] != tokens || after[phaseKey] != nil {
 			t.Fatalf("bad request attributes %v", after)
 		}
+	}
+}
+
+func TestVLLMEstimatedPhases(t *testing.T) {
+	services := map[string]Service{server: {Engine: vllm, Role: unified, Model: alias, EstimatePhaseTimestamps: true}}
+	for _, tc := range []struct {
+		name   string
+		change func(pcommon.Map)
+		want   []pcommon.Timestamp
+	}{
+		{"parent bound", func(a pcommon.Map) { a.Remove("gen_ai.latency.time_to_first_token") }, []pcommon.Timestamp{250, 350, 550, 850}},
+		{"first token bound", func(a pcommon.Map) { a.PutDouble("gen_ai.latency.time_to_first_token", 4e-7) }, []pcommon.Timestamp{150, 250, 450, 750}},
+		{"last token bound", func(a pcommon.Map) { a.PutDouble("gen_ai.latency.e2e", 8e-7) }, []pcommon.Timestamp{200, 300, 500, 800}},
+		{"zero queue", func(a pcommon.Map) { a.PutDouble("gen_ai.latency.time_in_queue", 0) }, []pcommon.Timestamp{300, 300, 500, 800}},
+		{"single token", func(a pcommon.Map) {
+			a.PutInt("gen_ai.usage.completion_tokens", 1)
+			a.PutDouble("gen_ai.latency.time_in_model_decode", 0)
+		}, []pcommon.Timestamp{400, 500, 700}},
+		{"single token without decode", func(a pcommon.Map) {
+			a.PutInt("gen_ai.usage.completion_tokens", 1)
+			a.Remove("gen_ai.latency.time_in_model_decode")
+		}, []pcommon.Timestamp{400, 500, 700}},
+		{"missing decode", func(a pcommon.Map) { a.Remove("gen_ai.latency.time_in_model_decode") }, nil},
+		{"missing prefill", func(a pcommon.Map) { a.Remove("gen_ai.latency.time_in_model_prefill") }, nil},
+		{"invalid TTFT", func(a pcommon.Map) { a.PutDouble("gen_ai.latency.time_to_first_token", 2e-7) }, nil},
+		{"invalid E2E", func(a pcommon.Map) { a.PutDouble("gen_ai.latency.e2e", math.NaN()) }, nil},
+		{"no room", func(a pcommon.Map) { a.PutDouble("gen_ai.latency.time_in_model_decode", 1e-6) }, nil},
+		{"overflow", func(a pcommon.Map) { a.PutDouble("gen_ai.latency.time_in_queue", math.MaxFloat64) }, nil},
+		{"negative", func(a pcommon.Map) { a.PutDouble("gen_ai.latency.time_in_queue", -1) }, nil},
+		{"inconsistent count", func(a pcommon.Map) { a.PutInt("gen_ai.usage.completion_tokens", 1) }, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			td := ptrace.NewTraces()
+			spans := group(td, server)
+			s := vllmRequest(spans)
+			tc.change(s.Attributes())
+			process(t, td, services)
+			process(t, td, services)
+			if tc.want == nil {
+				if spans.Len() != 1 || s.Name() != request {
+					t.Fatal("invalid timing must leave only the normalized request")
+				}
+				return
+			}
+			checkPhases(t, spans, estimated, tc.want...)
+		})
+	}
+}
+
+func TestVLLMExistingPhase(t *testing.T) {
+	td := ptrace.NewTraces()
+	spans := group(td, server)
+	vllmRequest(spans)
+	add(spans, "inference.prefill", 2, 1, 300, 500)
+	process(t, td, map[string]Service{server: {Engine: vllm, Role: unified, Model: alias, EstimatePhaseTimestamps: true}})
+	if spans.Len() != 2 || spans.At(0).Name() != request || spans.At(1).StartTimestamp() != 300 {
+		t.Fatal("existing phase must be preserved without adding estimated spans")
 	}
 }
 
@@ -229,11 +288,11 @@ func TestSGLang(t *testing.T) {
 		process(t, td, services) // Reprocessing must not duplicate phases.
 		switch tokens {
 		case 1:
-			checkPhases(t, spans, 200, 300, 500)
+			checkPhases(t, spans, derived, 200, 300, 500)
 		case 2:
-			checkPhases(t, spans, 200, 300, 500, 700)
+			checkPhases(t, spans, derived, 200, 300, 500, 700)
 		case 3:
-			checkPhases(t, spans, 200, 300, 500, 800)
+			checkPhases(t, spans, derived, 200, 300, 500, 800)
 		}
 		if strAttr(s.Attributes(), idKey) != "abc" || stages.At(1).Name() != "prefill_waiting" ||
 			s.Attributes().AsRaw()["gen_ai.usage.cache_read.input_tokens"] != int64(22) {
@@ -292,6 +351,7 @@ func TestServiceConfig(t *testing.T) {
 		{},
 		{Services: map[string]Service{server: {Engine: "unsupported"}}},
 		{Services: map[string]Service{server: {Engine: vllm, Role: "mixed"}}},
+		{Services: map[string]Service{server: {Engine: sglang, EstimatePhaseTimestamps: true}}},
 	} {
 		if cfg.Validate() == nil {
 			t.Fatalf("accepted bad config: %v", cfg)
